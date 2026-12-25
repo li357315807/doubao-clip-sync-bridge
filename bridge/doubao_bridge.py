@@ -6,9 +6,9 @@
              ── POST /action (入队即回) ────────▶
 
 安全：
-- 只监听 127.0.0.1，不跟随任何重定向，永不返回凭据或 Cookie。
-- 默认采用本机免凭据模式（拒绝带浏览器 Origin / Sec-Fetch-Site 头及非本机 Host 头的跨站/DNS 重绑定请求）。
-- 如需启用 Bearer 配对凭据，可加 --require-token（读/生成同目录 token.txt）或 --token 启动。
+- 只监听 127.0.0.1，不跟随任何重定向，永不返回豆包凭据或 Cookie。
+- 默认强制校验 Bearer 配对凭据（自动读取/生成同目录 token.txt），且开机自启重启后保持鉴权模式。
+- 同时拒绝带浏览器 Origin / Sec-Fetch-Site 头及非本机 Host 头的跨站/DNS 重绑定请求。
 """
 
 import argparse
@@ -146,11 +146,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
         self._json(200, result)
 
 
-def install_autostart(pythonw: str = None, script_path: str = None, port: int = DEFAULT_PORT, data_dir: str = DEFAULT_DATA_DIR):
-    """在 Windows「启动」文件夹创建指向 pythonw.exe 的快捷方式，并立即后台启动桥接服务。"""
-    import ctypes
-    from ctypes import wintypes as wt
-
+def install_autostart(pythonw: str = None, script_path: str = None, port: int = DEFAULT_PORT,
+                      data_dir: str = DEFAULT_DATA_DIR, no_auth: bool = False):
+    """在 Windows「启动」文件夹创建指向 pythonw.exe 的快捷方式，保持默认 Bearer 鉴权模式。"""
     startup = Path(os.environ.get("APPDATA", "")) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup"
     startup.mkdir(parents=True, exist_ok=True)
     lnk = startup / AUTOSTART_NAME
@@ -160,8 +158,9 @@ def install_autostart(pythonw: str = None, script_path: str = None, port: int = 
         pythonw = sys.executable
     script_path = script_path or str(SCRIPT_DIR / "doubao_bridge.py")
 
-    # 用 PowerShell 创建 WScript.Shell 快捷方式，参数带 --minimized
-    args = f'"{script_path}" --port {int(port)} --data-dir "{data_dir}" --background'
+    # 用 PowerShell 创建 WScript.Shell 快捷方式，参数带 --minimized；重启后默认仍保持 Bearer 鉴权
+    extra = " --no-auth" if no_auth else ""
+    args = f'"{script_path}" --port {int(port)} --data-dir "{data_dir}" --background{extra}'
     ps = (
         f"$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{str(lnk).replace(chr(39), chr(39)*2)}');"
         f"$s.TargetPath='{pythonw}';"
@@ -240,15 +239,24 @@ def main():
     ap = argparse.ArgumentParser(description="岛仔 · 豆包剪贴板同步桥接服务")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--data-dir", default=DEFAULT_DATA_DIR)
-    ap.add_argument("--require-token", action="store_true", help="启用 Bearer 配对凭据校验（默认免凭据，仅接受本机非浏览器请求）")
-    ap.add_argument("--token", default="", help="显式指定 Bearer 配对凭据（指定后自动开启校验）")
+    ap.add_argument("--require-token", action="store_true", help="（兼容参数）默认已强制开启 Bearer 配对凭据校验")
+    ap.add_argument("--no-auth", action="store_true", help="仅限本机临时调试：关闭 Bearer 凭据校验（不推荐）")
+    ap.add_argument("--token", default="", help="显式指定 Bearer 配对凭据（默认自动读/写同目录 token.txt）")
     ap.add_argument("--background", action="store_true", help="后台模式（日志写入 data-dir/bridge.log）")
     ap.add_argument("--install-autostart", action="store_true", help="创建开机自启快捷方式并立即（重）启后台服务")
     ap.add_argument("--remove-autostart", action="store_true", help="删除开机自启快捷方式并停止后台桥接进程")
     args = ap.parse_args()
 
+    use_auth = not args.no_auth or bool(args.require_token or args.token)
+
     if args.install_autostart:
-        lnk = install_autostart(port=args.port, data_dir=args.data_dir)
+        tok = load_or_create_token(args.token) if use_auth else ""
+        if args.token and use_auth:
+            tmp = str(TOKEN_FILE) + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(tok)
+            os.replace(tmp, TOKEN_FILE)
+        lnk = install_autostart(port=args.port, data_dir=args.data_dir, no_auth=not use_auth)
         _say(f"已创建开机自启：{lnk}")
         if is_running(args.port):
             _say("检测到旧版桥接正在运行，正在重启为最新版本…")
@@ -263,10 +271,8 @@ def main():
                 pythonw = sys.executable
             import subprocess
             cmd = [pythonw, str(SCRIPT_DIR / "doubao_bridge.py"), "--port", str(args.port), "--data-dir", args.data_dir, "--background"]
-            if args.require_token:
-                cmd.append("--require-token")
-            if args.token:
-                cmd.extend(["--token", args.token])
+            if not use_auth:
+                cmd.append("--no-auth")
             subprocess.Popen(
                 cmd,
                 cwd=str(SCRIPT_DIR), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -277,10 +283,12 @@ def main():
             time.sleep(0.3)
         if is_running(args.port):
             _say(f"桥接服务已在后台运行：http://127.0.0.1:{args.port}/status")
-            if args.require_token or args.token:
-                _say(f"配对凭据在：{TOKEN_FILE}")
+            if use_auth:
+                _say(f"Bearer 配对凭据文件：{TOKEN_FILE}")
+                _say(f"配对凭据值：{tok}")
+                _say("请在岛仔插件详情「授权数据源」中填写上述地址与配对凭据（重启后自动保持认证）。")
             else:
-                _say("当前为免凭据模式：岛仔授权数据源时直接保存预填地址即可，无需填写 Token。")
+                _say("警告：当前以 --no-auth 调试模式运行，建议默认开启 Bearer 凭据认证。")
         else:
             _say("桥接服务未能启动，请检查端口占用（日志见 data-dir/bridge.log）")
         return
@@ -298,12 +306,12 @@ def main():
 
     Path(args.data_dir).mkdir(parents=True, exist_ok=True)
     try:
-        token = load_or_create_token(args.token) if (args.require_token or args.token) else ""
+        token = load_or_create_token(args.token) if use_auth else ""
         engine = SyncEngine(args.data_dir)
         server = BridgeServer(("127.0.0.1", args.port), BridgeHandler, engine, token)
         engine.start()
 
-        mode = "Bearer 凭据模式" if token else "本机免凭据模式"
+        mode = "Bearer 凭据模式" if token else "无凭据调试模式"
         _log_file_line(args.data_dir, f"桥接启动 v{VERSION} http://127.0.0.1:{args.port}/status（{mode}）")
         _say(f"豆包剪贴板同步桥接 v{VERSION} 已启动：http://127.0.0.1:{args.port}/status（{mode}）")
         if token:

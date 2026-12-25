@@ -599,8 +599,17 @@ class ClipboardWatcher:
         self._toast_queue = collections.deque(maxlen=8)
         self._tray_active = False
         self._tray_hide_at = 0.0
+        self._tray_clear_requested = False
         self._toast_icon = None
         self._toast_icon_owned = False
+
+    def clear_toast(self):
+        """清空待发通知队列并立即移除当前托盘通知。"""
+        self._toast_queue.clear()
+        self._tray_clear_requested = True
+        hwnd = self._hwnd
+        if hwnd:
+            user32.PostMessageW(hwnd, 0x0000, 0, 0)
 
     def show_toast(self, title: str, body: str, sound: bool = False):
         """投递一条 Windows 系统气泡通知（在窗口消息线程内通过 Shell_NotifyIconW 静默发送）。"""
@@ -714,6 +723,9 @@ class ClipboardWatcher:
                     user32.TranslateMessage(ctypes.byref(msg))
                     user32.DispatchMessageW(ctypes.byref(msg))
                 if hwnd:
+                    if self._tray_clear_requested:
+                        self._tray_clear_requested = False
+                        self._clear_tray_on_thread(hwnd)
                     while self._toast_queue:
                         title, body, sound = self._toast_queue.popleft()
                         try:
